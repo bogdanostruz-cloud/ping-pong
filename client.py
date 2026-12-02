@@ -2,14 +2,16 @@
 from pygame import *
 import socket
 import json
-from threading import Thread
+import threading
 import random
 import math
 from array import array
+from menu import menu
 
 WIDTH, HEIGHT = 800, 600
 
 init()
+
 try:
     mixer.init(frequency=22050, size=-16, channels=1)
 except:
@@ -17,7 +19,7 @@ except:
 
 screen = display.set_mode((WIDTH, HEIGHT))
 clock = time.Clock()
-display.set_caption("NEON PONG")
+display.set_caption("NEON PONG ONLINE")
 
 BLACK = (8, 10, 25)
 WHITE = (240, 245, 255)
@@ -30,8 +32,6 @@ font_win = font.Font(None, 65)
 font_main = font.Font(None, 38)
 font_small = font.Font(None, 25)
 font_score = font.Font(None, 75)
-
-# Музика та звуки
 
 def create_sound(freq, duration, volume=0.2):
     try:
@@ -48,7 +48,6 @@ def create_sound(freq, duration, volume=0.2):
     except:
         return None
 
-
 try:
     notes = [220, 277, 330, 277, 196, 247, 294, 247]
     music_data = array('h')
@@ -59,18 +58,16 @@ try:
             t = i / rate
             wave = math.sin(2 * math.pi * note * t)
             fade = min(1, i / 500, (rate * 0.5 - i) / 500)
-            music_data.append(int(32767 * 0.07 * wave * max(0, fade)))
+            music_data.append(int(32767 * 0.06 * wave * max(0, fade)))
 
     music = mixer.Sound(buffer=music_data.tobytes())
-    music.set_volume(0.35)
+    music.set_volume(0.3)
     music.play(-1)
 except:
     pass
 
-wall_sound = create_sound(500, 0.09, 0.2)
-platform_sound = create_sound(850, 0.12, 0.2)
-
-# Частинки фону
+wall_sound = create_sound(500, 0.09)
+platform_sound = create_sound(850, 0.12)
 
 particles = []
 
@@ -86,10 +83,10 @@ def draw_background():
     screen.fill(BLACK)
 
     for x in range(0, WIDTH, 50):
-        draw.line(screen, (17, 22, 45), (x, 0), (x, HEIGHT), 1)
+        draw.line(screen, (17, 22, 45), (x, 0), (x, HEIGHT))
 
     for y in range(0, HEIGHT, 50):
-        draw.line(screen, (17, 22, 45), (0, y), (WIDTH, y), 1)
+        draw.line(screen, (17, 22, 45), (0, y), (WIDTH, y))
 
     for p in particles:
         p[1] -= p[2]
@@ -101,13 +98,9 @@ def draw_background():
         draw.circle(screen, (35, 100, 130),
                     (int(p[0]), int(p[1])), p[3])
 
-    draw.line(screen, (40, 65, 100),
-              (WIDTH // 2, 0), (WIDTH // 2, HEIGHT), 2)
-
     for y in range(0, HEIGHT, 30):
         draw.rect(screen, (50, 70, 110),
                   (WIDTH // 2 - 2, y, 4, 13))
-
 
 def draw_glow(x, y, color, radius):
     glow = Surface((radius * 6, radius * 6), SRCALPHA)
@@ -120,234 +113,324 @@ def draw_glow(x, y, color, radius):
     screen.blit(glow, (int(x - radius * 3),
                        int(y - radius * 3)))
 
+def draw_button(rect, label, color):
+    hover = rect.collidepoint(mouse.get_pos())
+    current = WHITE if hover else color
 
-# Підключення до сервера
+    draw.rect(screen, current, rect, 2, border_radius=12)
 
-def connect_to_server():
-    while True:
-        try:
-            client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            client.connect(('localhost', 8080))
-            buffer = ""
-            game_state = {}
-            my_id = int(client.recv(24).decode())
-            return my_id, game_state, buffer, client
-        except:
-            time.delay(1000)
+    txt = font_main.render(label, True, current)
+    screen.blit(txt, txt.get_rect(center=rect.center))
 
+def connect_to_server(host, port):
+    client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    client.settimeout(8)
+    client.connect((host, port))
 
-game_over = False
-winner = None
-you_winner = None
+    data = b""
 
-my_id, game_state, buffer, client = connect_to_server()
+    while b"\n" not in data:
+        part = client.recv(24)
+        if not part:
+            raise ConnectionError("Сервер закрив з'єднання")
+        data += part
 
-def receive():
-    global buffer, game_state, game_over
+    line, remaining = data.split(b"\n", 1)
+    my_id = int(line.decode().strip())
 
-    while not game_over:
-        try:
-            data = client.recv(1024).decode()
+    client.settimeout(None)
+    client.setblocking(False)
 
-            if not data:
+    return client, my_id, remaining.decode()
+
+def play_game(host, port):
+    try:
+        client, my_id, buffer = connect_to_server(host, port)
+    except Exception as error:
+        return "Не вдалося підключитися: " + str(error)
+
+    game_state = {}
+    connection_lost = False
+    game_finished = False
+    ball_trail = []
+    last_sound_event = None
+    send_timer = 0
+
+    state_lock = threading.Lock()
+
+    def receive():
+        nonlocal buffer, connection_lost, game_finished
+
+        while not game_finished:
+            try:
+                data = client.recv(4096)
+
+                if not data:
+                    connection_lost = True
+                    break
+
+                buffer += data.decode()
+
+                while "\n" in buffer:
+                    packet, buffer = buffer.split("\n", 1)
+
+                    if packet.strip():
+                        state = json.loads(packet)
+
+                        with state_lock:
+                            game_state.clear()
+                            game_state.update(state)
+
+            except BlockingIOError:
+                time.sleep(0.005)
+            except Exception:
+                connection_lost = True
                 break
 
-            buffer += data
+    threading.Thread(target=receive, daemon=True).start()
 
-            while "\n" in buffer:
-                packet, buffer = buffer.split("\n", 1)
+    while True:
+        dt = clock.tick(60)
+        send_timer += dt
 
-                if packet.strip():
-                    game_state = json.loads(packet)
+        for e in event.get():
+            if e.type == QUIT:
+                game_finished = True
+                client.close()
+                return "exit"
 
-        except:
-            game_state["winner"] = -1
-            break
+            if e.type == KEYDOWN and e.key == K_ESCAPE:
+                game_finished = True
+                client.close()
+                return "menu"
 
-
-Thread(target=receive, daemon=True).start()
-
-ball_trail = []
-last_sound_event = None
-
-# Основний цикл
-
-while True:
-
-    for e in event.get():
-        if e.type == QUIT:
-            game_over = True
+        if connection_lost:
+            game_finished = True
             client.close()
-            quit()
-            exit()
+            return "З'єднання із сервером втрачено!"
 
-    draw_background()
+        keys = key.get_pressed()
 
-    # Відлік перед грою
+        # Керування відповідно до номера гравця
 
-    if "countdown" in game_state and game_state["countdown"] > 0:
+        command = None
 
-        countdown_text = font_win.render(
-            str(game_state["countdown"]), True, CYAN
-        )
-
-        draw_glow(WIDTH // 2, HEIGHT // 2, CYAN, 35)
-
-        screen.blit(
-            countdown_text,
-            countdown_text.get_rect(
-                center=(WIDTH // 2, HEIGHT // 2)
-            )
-        )
-
-        title = font_main.render("NEON PONG", True, PINK)
-        screen.blit(title, title.get_rect(center=(WIDTH // 2, 120)))
-
-        display.update()
-        clock.tick(60)
-        continue
-
-    # Перемога
-
-    if "winner" in game_state and game_state["winner"] is not None:
-
-        if you_winner is None:
-            you_winner = game_state["winner"] == my_id
-
-        if you_winner:
-            text = "Ти переміг!"
-            color = CYAN
+        if my_id == 0:
+            if keys[K_w] or keys[K_UP]:
+                command = "UP"
+            elif keys[K_s] or keys[K_DOWN]:
+                command = "DOWN"
         else:
-            text = "Ти програв!"
-            color = PINK
+            if keys[K_UP] or keys[K_w]:
+                command = "UP"
+            elif keys[K_DOWN] or keys[K_s]:
+                command = "DOWN"
 
-        draw_glow(WIDTH // 2, HEIGHT // 2, color, 50)
+        if command and send_timer >= 15:
+            try:
+                client.sendall(command.encode())
+            except:
+                connection_lost = True
 
-        win_text = font_win.render(text, True, color)
+            send_timer = 0
 
-        screen.blit(
-            win_text,
-            win_text.get_rect(center=(WIDTH // 2, HEIGHT // 2 - 30))
-        )
+        draw_background()
 
-        restart_text = font_main.render(
-            "K - рестарт", True, WHITE
-        )
+        with state_lock:
+            state = game_state.copy()
 
-        screen.blit(
-            restart_text,
-            restart_text.get_rect(center=(WIDTH // 2, HEIGHT // 2 + 65))
-        )
+        if not state:
+            waiting = font_main.render(
+                "ОЧІКУВАННЯ СТАНУ ГРИ...", True, CYAN
+            )
+            screen.blit(waiting,
+                        waiting.get_rect(center=(400, 300)))
 
-        display.update()
-        clock.tick(60)
-        continue
+            display.update()
+            continue
 
-    # Ігрове поле
+        # Відлік
 
-    if game_state:
+        countdown = state.get("countdown", 0)
 
-        paddles = game_state['paddles']
-        ball = game_state['ball']
+        if countdown > 0:
+            title = font_main.render("NEON PONG ONLINE", True, PINK)
+            screen.blit(title, title.get_rect(center=(400, 150)))
+
+            countdown_text = font_win.render(
+                str(countdown), True, CYAN
+            )
+
+            draw_glow(400, 300, CYAN, 35)
+            screen.blit(countdown_text,
+                        countdown_text.get_rect(center=(400, 300)))
+
+            display.update()
+            continue
+
+        # Перемога
+
+        winner = state.get("winner")
+
+        if winner is not None:
+            if winner == my_id:
+                text_value = "ТИ ПЕРЕМІГ!"
+                color = CYAN
+            else:
+                text_value = "ТИ ПРОГРАВ!"
+                color = PINK
+
+            draw_glow(400, 240, color, 50)
+
+            result = font_win.render(text_value, True, color)
+            screen.blit(result, result.get_rect(center=(400, 240)))
+
+            score = state.get("scores", [0, 0])
+            score_text = font_main.render(
+                f"{score[0]} : {score[1]}", True, WHITE
+            )
+            screen.blit(score_text,
+                        score_text.get_rect(center=(400, 315)))
+
+            restart = font_small.render(
+                "ESC - повернутися в меню", True, WHITE
+            )
+            screen.blit(restart,
+                        restart.get_rect(center=(400, 390)))
+
+            display.update()
+            continue
+
+        paddles = state["paddles"]
+        ball = state["ball"]
 
         # Слід м'яча
 
-        ball_trail.append((ball['x'], ball['y']))
+        ball_trail.append((int(ball["x"]), int(ball["y"])))
 
         if len(ball_trail) > 10:
             ball_trail.pop(0)
 
         for i, pos in enumerate(ball_trail):
-            radius = 3 + i
-            alpha_color = (0, 80 + i * 12, 150 + i * 10)
-
             draw.circle(
                 screen,
-                alpha_color,
-                (int(pos[0]), int(pos[1])),
-                radius
+                (0, 80 + i * 12, 150 + i * 10),
+                pos,
+                3 + i
             )
 
         # Платформи
 
-        draw_glow(30, paddles['0'] + 50, CYAN, 22)
-        draw_glow(WIDTH - 30, paddles['1'] + 50, PINK, 22)
+        draw_glow(30, paddles["0"] + 50, CYAN, 22)
+        draw_glow(770, paddles["1"] + 50, PINK, 22)
 
-        draw.rect(
-            screen, CYAN,
-            (20, paddles['0'], 20, 100),
-            border_radius=8
-        )
+        draw.rect(screen, CYAN,
+                  (20, int(paddles["0"]), 20, 100),
+                  border_radius=8)
 
-        draw.rect(
-            screen, PINK,
-            (WIDTH - 40, paddles['1'], 20, 100),
-            border_radius=8
-        )
+        draw.rect(screen, PINK,
+                  (760, int(paddles["1"]), 20, 100),
+                  border_radius=8)
 
         # М'яч
 
-        draw_glow(ball['x'], ball['y'], WHITE, 14)
+        draw_glow(ball["x"], ball["y"], WHITE, 14)
 
-        draw.circle(
-            screen, WHITE,
-            (int(ball['x']), int(ball['y'])), 10
-        )
+        draw.circle(screen, WHITE,
+                    (int(ball["x"]), int(ball["y"])), 10)
 
         # Рахунок
 
         score0 = font_score.render(
-            str(game_state['scores'][0]), True, CYAN
+            str(state["scores"][0]), True, CYAN
         )
-
         score1 = font_score.render(
-            str(game_state['scores'][1]), True, PINK
+            str(state["scores"][1]), True, PINK
         )
 
-        screen.blit(score0, (WIDTH // 2 - 100, 25))
-        screen.blit(score1, (WIDTH // 2 + 45, 25))
+        screen.blit(score0, (300, 25))
+        screen.blit(score1, (460, 25))
 
-        # Звуки зіткнень
+        # Звуки
 
-        sound_event = game_state.get('sound_event')
+        sound_event = state.get("sound_event")
 
-        if sound_event != last_sound_event:
-
-            if sound_event == 'wall_hit' and wall_sound:
+        if sound_event and sound_event != last_sound_event:
+            if sound_event == "wall_hit" and wall_sound:
                 wall_sound.play()
-
-            elif sound_event == 'platform_hit' and platform_sound:
+            elif sound_event == "platform_hit" and platform_sound:
                 platform_sound.play()
 
         last_sound_event = sound_event
 
-    else:
-        waiting = font_main.render(
-            "Очікування гравців...", True, CYAN
+        # Інформація
+
+        title = font_small.render(
+            f"NEON PONG ONLINE | PLAYER {my_id + 1}",
+            True, WHITE
+        )
+        screen.blit(title, (15, 15))
+
+        controls = "W/S" if my_id == 0 else "СТРІЛКИ"
+        info = font_small.render(
+            controls + " - рух | ESC - меню",
+            True, (120, 140, 170)
         )
 
-        screen.blit(
-            waiting,
-            waiting.get_rect(center=(WIDTH // 2, HEIGHT // 2))
-        )
+        screen.blit(info,
+                    info.get_rect(center=(400, 575)))
 
-    # Назва гри
+        display.update()
 
-    title = font_small.render("NEON PONG", True, (100, 130, 170))
-    screen.blit(title, (15, 15))
+def main():
+    while True:
+        result = menu()
 
-    display.update()
-    clock.tick(60)
+        if result is None:
+            break
 
-    # Керування
+        host, port = result
 
-    keys = key.get_pressed()
+        message = play_game(host, port)
 
-    try:
-        if keys[K_w]:
-            client.send(b"UP")
+        if message == "exit":
+            break
 
-        elif keys[K_s]:
-            client.send(b"DOWN")
-    except:
-        pass
+        if message == "menu":
+            continue
+
+        # Показуємо помилку підключення
+
+        while True:
+            for e in event.get():
+                if e.type == QUIT:
+                    return
+
+                if e.type == KEYDOWN:
+                    if e.key == K_ESCAPE or e.key == K_RETURN:
+                        break
+            else:
+                screen.fill(BLACK)
+
+                error = font_main.render(
+                    message, True, PINK
+                )
+                screen.blit(error,
+                    error.get_rect(center=(400, 270)))
+
+                back = font_small.render(
+                    "ENTER - повернутися в меню",
+                    True, CYAN
+                )
+                screen.blit(back,
+                    back.get_rect(center=(400, 340)))
+
+                display.update()
+                clock.tick(60)
+                continue
+
+            break
+
+main()
+quit()
+
